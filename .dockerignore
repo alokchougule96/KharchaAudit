@@ -1,0 +1,7 @@
+.git
+__pycache__
+*.docx
+report_diagrams
+build_final_project_report.py
+build_perfect_synopsis.py
+generate_diagrams.py

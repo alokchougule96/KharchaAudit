@@ -191,10 +191,16 @@ def query_llm_auditor(
 ) -> Optional[AuditorMemo]:
     """
     Queries Google Gemini or OpenAI with strict Pydantic JSON output enforcement.
-    Falls back gracefully if API keys are unset or network errors occur.
+    Routes strictly by key prefix when a custom key is provided, and falls back
+    gracefully if API keys are unset or network errors occur.
     """
-    gemini_key = api_key or os.getenv("GEMINI_API_KEY")
-    openai_key = api_key or os.getenv("OPENAI_API_KEY")
+    clean_key = api_key.strip() if api_key else ""
+    if clean_key:
+        gemini_key = clean_key if clean_key.startswith("AIza") else None
+        openai_key = clean_key if clean_key.startswith("sk-") else None
+    else:
+        gemini_key = os.getenv("GEMINI_API_KEY")
+        openai_key = os.getenv("OPENAI_API_KEY")
 
     if gemini_key:
         try:
@@ -239,17 +245,22 @@ def query_llm_auditor(
     return None
 
 
-def generate_auditor_memo(data: Dict[str, Any], api_key: Optional[str] = None) -> AuditorMemo:
+def generate_auditor_memo(
+    data: Dict[str, Any],
+    api_key: Optional[str] = None,
+    use_llm: bool = False
+) -> AuditorMemo:
     """
     Main dispatch: generates a strict AuditorMemo using LLM structured outputs
-    if configured, or the deterministic local auditor engine.
+    only when explicitly enabled via use_llm=True and configured with an API key,
+    or falls back to the deterministic local auditor engine.
     """
-    payload = build_audit_context_payload(data)
-    anm_id = data.get("anomaly_id", "ANM-001")
-    vendor = data.get("clean_vendor") or data.get("vendor", "UNKNOWN_ENTITY")
-
-    llm_memo = query_llm_auditor(payload, anm_id, vendor, api_key=api_key)
-    if llm_memo is not None:
-        return llm_memo
+    if use_llm:
+        payload = build_audit_context_payload(data)
+        anm_id = data.get("anomaly_id", "ANM-001")
+        vendor = data.get("clean_vendor") or data.get("vendor", "UNKNOWN_ENTITY")
+        llm_memo = query_llm_auditor(payload, anm_id, vendor, api_key=api_key)
+        if llm_memo is not None:
+            return llm_memo
 
     return deterministic_audit_memo(data)

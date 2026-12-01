@@ -27,9 +27,11 @@ SCHEMA_PATH = os.path.join(os.path.dirname(__file__), "schema.sql")
 # Handcrafted for Indian personal banking & digital UPI payment ecosystems
 # ---------------------------------------------------------------------------
 INDIAN_CANONICAL_MERCHANTS: List[Tuple[str, str, str]] = [
-    # Quick Commerce & Food Delivery
-    (r"\b(SWIGGY|SWIGGY\*?ONE|BUNDL TECHNOLOGIES)\b", "SWIGGY", "Food Delivery & Dining"),
-    (r"\b(ZOMATO|ZOMATO\*?GOLD|DEEPINDER)\b", "ZOMATO", "Food Delivery & Dining"),
+    # Quick Commerce & Food Delivery (Match specific subscriptions before generic vendor)
+    (r"\b(SWIGGY[\s\-\*]?ONE|BUNDL.*MEMBERSHIP)\b", "SWIGGY ONE", "OTT & Subscriptions"),
+    (r"\b(ZOMATO[\s\-\*]?GOLD)\b", "ZOMATO GOLD", "OTT & Subscriptions"),
+    (r"\b(SWIGGY|BUNDL TECHNOLOGIES)\b", "SWIGGY", "Food Delivery & Dining"),
+    (r"\b(ZOMATO|DEEPINDER)\b", "ZOMATO", "Food Delivery & Dining"),
     (r"\b(BLINKIT|GROFERS)\b", "BLINKIT", "Quick Commerce & Groceries"),
     (r"\b(ZEPTO|KIRANAKART)\b", "ZEPTO", "Quick Commerce & Groceries"),
     (r"\b(INSTAMART)\b", "SWIGGY INSTAMART", "Quick Commerce & Groceries"),
@@ -139,9 +141,9 @@ def format_inr(number: float, show_paise: bool = True) -> str:
         return "₹0.00"
 
     is_negative = number < 0
-    num_abs = abs(number)
-    paise_part = f"{num_abs:.2f}".split(".")[1] if show_paise else ""
-    int_part = str(int(num_abs))
+    num_abs = abs(float(number))
+    rounded_str = f"{num_abs:.2f}"
+    int_part, paise_part = rounded_str.split(".")
 
     if len(int_part) <= 3:
         formatted_int = int_part
@@ -242,14 +244,20 @@ def parse_and_sanitize_transactions(df: pd.DataFrame) -> pd.DataFrame:
 
     # Match common Indian bank statement column names
     col_mapping = {}
+    debit_col = None
+    credit_col = None
     for col in df.columns:
-        c_low = col.strip().lower().replace(" ", "_")
+        c_low = col.strip().lower().replace(" ", "_").replace(".", "")
         if c_low in ["date", "txn_date", "transaction_date", "value_date", "posted_date"]:
             col_mapping[col] = "date"
         elif c_low in ["description", "narration", "particulars", "remarks", "vendor", "payee"]:
             col_mapping[col] = "vendor"
-        elif c_low in ["amount", "txn_amount", "transaction_amount", "debit_amount", "withdrawal_amount"]:
+        elif c_low in ["amount", "txn_amount", "transaction_amount"]:
             col_mapping[col] = "amount"
+        elif c_low in ["debit_amount", "withdrawal_amount", "withdrawal_amt", "debit", "dr"]:
+            debit_col = col
+        elif c_low in ["credit_amount", "deposit_amount", "deposit_amt", "credit", "cr"]:
+            credit_col = col
         elif c_low in ["type", "dr_cr", "cr_dr", "transaction_type", "entry_type"]:
             col_mapping[col] = "type"
         elif c_low in ["category", "expense_head", "classification"]:
@@ -257,13 +265,34 @@ def parse_and_sanitize_transactions(df: pd.DataFrame) -> pd.DataFrame:
 
     df = df.rename(columns=col_mapping)
 
+    # Handle separate Withdrawal/Debit and Deposit/Credit columns from HDFC/SBI/ICICI exports
+    if "amount" not in df.columns and (debit_col or credit_col):
+        deb_vals = (
+            pd.to_numeric(df[debit_col].astype(str).str.replace(r"[^\d.-]", "", regex=True), errors="coerce").fillna(0.0)
+            if debit_col and debit_col in df.columns else pd.Series(0.0, index=df.index)
+        )
+        cred_vals = (
+            pd.to_numeric(df[credit_col].astype(str).str.replace(r"[^\d.-]", "", regex=True), errors="coerce").fillna(0.0)
+            if credit_col and credit_col in df.columns else pd.Series(0.0, index=df.index)
+        )
+        df["amount"] = np.where(deb_vals.abs() > 0, deb_vals.abs(), cred_vals.abs())
+        if "type" not in df.columns:
+            df["type"] = np.where(cred_vals.abs() > 0, "credit", "debit")
+
     required = ["date", "vendor", "amount"]
     missing = [c for c in required if c not in df.columns]
     if missing:
         raise ValueError(f"Uploaded statement missing required columns: {missing}. Found: {list(df.columns)}")
 
-    # Standardize dates to YYYY-MM-DD
-    df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    # Standardize dates to YYYY-MM-DD (handles ISO YYYY-MM-DD and Indian DD/MM/YYYY cleanly)
+    raw_dates = df["date"].astype(str).str.strip()
+    iso_mask = raw_dates.str.match(r"^\d{4}[-/]\d{2}[-/]\d{2}")
+    parsed_dates = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+    if iso_mask.any():
+        parsed_dates.loc[iso_mask] = pd.to_datetime(raw_dates.loc[iso_mask], errors="coerce")
+    if (~iso_mask).any():
+        parsed_dates.loc[~iso_mask] = pd.to_datetime(raw_dates.loc[~iso_mask], errors="coerce", dayfirst=True)
+    df["date"] = parsed_dates.dt.strftime("%Y-%m-%d")
     df = df.dropna(subset=["date"])
 
     # Parse Amount in INR

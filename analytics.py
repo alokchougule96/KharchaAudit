@@ -11,6 +11,7 @@ Implements:
 
 import calendar
 from datetime import datetime, timedelta
+import hashlib
 import os
 import sqlite3
 from typing import Any, Dict, List, Optional, Tuple
@@ -20,6 +21,13 @@ from sklearn.ensemble import IsolationForest
 from sklearn.preprocessing import StandardScaler
 
 from ingestion import DATABASE_PATH, format_inr
+
+
+def _stable_anomaly_id(prefix: str, clean_vendor: str, extra_key: Any = "") -> str:
+    """Generates a deterministic, collision-resistant anomaly ID."""
+    raw = f"{prefix}:{clean_vendor}:{extra_key}".encode("utf-8")
+    digest = hashlib.sha1(raw).hexdigest()[:6].upper()
+    return f"ANM-{prefix}-{digest}"
 
 
 def detect_subscription_drift(
@@ -78,7 +86,7 @@ def detect_subscription_drift(
         # Check for meaningful upward drift
         if pct_variance >= drift_threshold_pct and nominal_variance >= min_nominal_increase:
             annualized_drain = round(nominal_variance * multiplier, 2)
-            anomaly_id = f"ANM-SUB-{counter:03d}"
+            anomaly_id = _stable_anomaly_id("SUB", clean_vendor, latest_txn.get("id", ""))
             counter += 1
 
             finding_text = (
@@ -158,9 +166,18 @@ def detect_outliers_and_velocity_spikes(
     debits["frequency_score"] = frequency_scores
     debits["short_burst_count"] = short_burst_counts
 
-    # Calculate univariate Z-scores per category
-    debits["cat_mean"] = debits.groupby("category")["amount"].transform("mean")
-    debits["cat_std"] = debits.groupby("category")["amount"].transform("std").fillna(1.0).replace(0, 1.0)
+    # Calculate univariate Z-scores per category (fallback to global median/std for singleton categories)
+    global_median = float(debits["amount"].median())
+    global_std = float(debits["amount"].std()) if len(debits) > 1 else 1.0
+    if global_std == 0:
+        global_std = 1.0
+
+    cat_counts = debits.groupby("category")["amount"].transform("count")
+    cat_means = debits.groupby("category")["amount"].transform("mean")
+    cat_stds = debits.groupby("category")["amount"].transform("std").fillna(global_std).replace(0, global_std)
+
+    debits["cat_mean"] = np.where(cat_counts >= 2, cat_means, global_median)
+    debits["cat_std"] = np.where(cat_counts >= 2, cat_stds, global_std)
     debits["z_score"] = (debits["amount"] - debits["cat_mean"]) / debits["cat_std"]
 
     # 2. Train Isolation Forest
@@ -173,7 +190,7 @@ def detect_outliers_and_velocity_spikes(
     debits["iso_pred"] = iso.fit_predict(scaled_features)
 
     anomalies: List[Dict[str, Any]] = []
-    counter = 1
+    seen_velocity_vendors = set()
 
     for _, row in debits.iterrows():
         is_iso_outlier = row["iso_pred"] == -1
@@ -183,57 +200,96 @@ def detect_outliers_and_velocity_spikes(
         if not (is_iso_outlier or is_z_outlier or is_velocity_burst):
             continue
 
+        clean_vendor = str(row["clean_vendor"])
         amount = float(row["amount"])
         baseline = float(row["cat_mean"])
         z_val = float(row["z_score"])
-        nominal_var = max(0.0, amount - baseline)
-        delta_pct = (nominal_var / baseline * 100.0) if baseline > 0 else 0.0
 
         if is_velocity_burst and row["short_burst_count"] > 2:
+            if clean_vendor in seen_velocity_vendors:
+                continue
+            seen_velocity_vendors.add(clean_vendor)
+
+            # Aggregate the entire 48h burst cluster for this merchant
+            current_time = row["date_dt"]
+            t_minus_2 = current_time - pd.Timedelta(hours=48)
+            cluster_rows = debits[
+                (debits["clean_vendor"] == clean_vendor)
+                & (debits["date_dt"] <= current_time)
+                & (debits["date_dt"] >= t_minus_2)
+            ]
+            cluster_total = float(cluster_rows["amount"].sum())
+            cluster_count = len(cluster_rows)
+            vendor_non_burst = debits[
+                (debits["clean_vendor"] == clean_vendor) & (debits["date_dt"] < t_minus_2)
+            ]["amount"]
+            ref_baseline = float(vendor_non_burst.mean()) if not vendor_non_burst.empty else float(cluster_rows["amount"].mean())
+            nominal_var = max(0.0, cluster_total - ref_baseline)
+            delta_pct = (nominal_var / ref_baseline * 100.0) if ref_baseline > 0 else 0.0
+
             anomaly_type = "VELOCITY_SPIKE"
             rec_action = "BLOCK_AUTOPAY"
-            annualized_drain = round(amount * 12.0, 2)
+            annualized_drain = round(nominal_var * 12.0, 2)
             finding_text = (
-                f"High-frequency settlement cluster observed for {row['clean_vendor']}: {row['short_burst_count']} transactions "
-                f"executed within 48 hours in '{row['category']}'. Transaction amount: {format_inr(amount)} (Z-Score: {z_val:.2f}, "
-                f"Category Average: {format_inr(baseline)})."
+                f"High-frequency settlement cluster observed for {clean_vendor}: {cluster_count} transactions "
+                f"executed within 48 hours in '{row['category']}'. Cluster total: {format_inr(cluster_total)} "
+                f"(Single-order baseline: {format_inr(ref_baseline)}, +{delta_pct:.1f}% burst expansion)."
             )
-            prompt = f"Authorize transaction frequency review on {row['clean_vendor']}? (Y/N)"
-            prefix = "VEL"
+            prompt = f"Authorize transaction frequency review on {clean_vendor}? (Y/N)"
+            anomaly_id = _stable_anomaly_id("VEL", clean_vendor, row["date"])
+
+            anomalies.append({
+                "anomaly_id": anomaly_id,
+                "transaction_id": int(row["id"]) if "id" in row and pd.notna(row["id"]) else None,
+                "vendor": str(row["vendor"]),
+                "clean_vendor": clean_vendor,
+                "category": str(row["category"]),
+                "anomaly_type": anomaly_type,
+                "cadence": "BURST_48H",
+                "baseline_amount": round(ref_baseline, 2),
+                "current_amount": round(cluster_total, 2),
+                "delta_pct": round(delta_pct, 2),
+                "nominal_variance": round(nominal_var, 2),
+                "z_score": round(z_val, 2),
+                "annualized_drain": annualized_drain,
+                "empirical_finding": finding_text,
+                "recommended_action": rec_action,
+                "confirmation_prompt": prompt,
+                "status": "PENDING"
+            })
         else:
+            nominal_var = max(0.0, amount - baseline)
+            delta_pct = (nominal_var / baseline * 100.0) if baseline > 0 else 0.0
             anomaly_type = "VOLUME_ANOMALY"
             rec_action = "RECLASSIFY" if z_val < 3.5 else "BLOCK_AUTOPAY"
-            annualized_drain = round(nominal_var * 4.0, 2)
+            annualized_drain = round(nominal_var, 2) if delta_pct > 500.0 else round(nominal_var * 4.0, 2)
             finding_text = (
-                f"Statistical spending outlier detected in '{row['category']}' by {row['clean_vendor']}. "
-                f"Amount of {format_inr(amount)} deviates significantly from category mean of {format_inr(baseline)} "
+                f"Statistical spending outlier detected in '{row['category']}' by {clean_vendor}. "
+                f"Amount of {format_inr(amount)} deviates significantly from benchmark baseline of {format_inr(baseline)} "
                 f"(+{delta_pct:.1f}% nominal delta, Empirical Z-Score: {z_val:.2f})."
             )
-            prompt = f"Authorize auditing or reclassifying {row['clean_vendor']} ({format_inr(amount)})? (Y/N)"
-            prefix = "VOL"
+            prompt = f"Authorize auditing or reclassifying {clean_vendor} ({format_inr(amount)})? (Y/N)"
+            anomaly_id = _stable_anomaly_id("VOL", clean_vendor, row.get("id", row["date"]))
 
-        anomaly_id = f"ANM-{prefix}-{counter:03d}"
-        counter += 1
-
-        anomalies.append({
-            "anomaly_id": anomaly_id,
-            "transaction_id": int(row["id"]) if "id" in row and pd.notna(row["id"]) else None,
-            "vendor": str(row["vendor"]),
-            "clean_vendor": str(row["clean_vendor"]),
-            "category": str(row["category"]),
-            "anomaly_type": anomaly_type,
-            "cadence": "SPORADIC_SPIKE",
-            "baseline_amount": round(baseline, 2),
-            "current_amount": round(amount, 2),
-            "delta_pct": round(delta_pct, 2),
-            "nominal_variance": round(nominal_var, 2),
-            "z_score": round(z_val, 2),
-            "annualized_drain": annualized_drain,
-            "empirical_finding": finding_text,
-            "recommended_action": rec_action,
-            "confirmation_prompt": prompt,
-            "status": "PENDING"
-        })
+            anomalies.append({
+                "anomaly_id": anomaly_id,
+                "transaction_id": int(row["id"]) if "id" in row and pd.notna(row["id"]) else None,
+                "vendor": str(row["vendor"]),
+                "clean_vendor": clean_vendor,
+                "category": str(row["category"]),
+                "anomaly_type": anomaly_type,
+                "cadence": "SPORADIC_SPIKE",
+                "baseline_amount": round(baseline, 2),
+                "current_amount": round(amount, 2),
+                "delta_pct": round(delta_pct, 2),
+                "nominal_variance": round(nominal_var, 2),
+                "z_score": round(z_val, 2),
+                "annualized_drain": annualized_drain,
+                "empirical_finding": finding_text,
+                "recommended_action": rec_action,
+                "confirmation_prompt": prompt,
+                "status": "PENDING"
+            })
 
     return anomalies
 
@@ -285,7 +341,7 @@ def compute_monthly_run_rate_projections(
         variance = projected_run_rate - baseline_rate
         pct_variance = ((variance / baseline_rate) * 100.0) if baseline_rate > 0 else (100.0 if projected_run_rate > 0 else 0.0)
 
-        is_elevated = pct_variance > 15.0 and variance > 1500.0
+        is_elevated = baseline_rate > 0 and pct_variance > 15.0 and variance > 1500.0
 
         rows.append({
             "category": cat,
@@ -297,10 +353,10 @@ def compute_monthly_run_rate_projections(
             "status": "ELEVATED" if is_elevated else "NOMINAL"
         })
 
-        # Flag Category Leak Anomaly
+        # Flag Category Leak Anomaly (requires an established trailing baseline > 0)
         if is_elevated and variance > 2000.0:
             annualized_drain = round(variance * 12.0, 2)
-            anomaly_id = f"ANM-LEA-{leak_counter:03d}"
+            anomaly_id = _stable_anomaly_id("LEA", cat, max_date.strftime("%Y-%m"))
             leak_counter += 1
 
             finding_text = (
@@ -407,7 +463,8 @@ def run_full_forensic_pipeline(db_path: str = DATABASE_PATH) -> Dict[str, Any]:
 
     debits = df[df["type"] == "debit"]
     sub_count = len(sub_anomalies)
-    total_drain = sum(f["annualized_drain"] for f in all_findings if f["status"] == "PENDING")
+    pending_df = persisted_findings_df[persisted_findings_df["status"] == "PENDING"] if not persisted_findings_df.empty else persisted_findings_df
+    total_drain = float(pending_df["annualized_drain"].sum()) if not pending_df.empty else 0.0
 
     return {
         "transactions_count": len(df),
